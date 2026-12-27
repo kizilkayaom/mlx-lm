@@ -101,6 +101,25 @@ def default_loss(model, batch, lengths):
     return ce, ntoks
 
 
+def _check_targets(offsets, lengths, width, max_seq_length, group):
+    # default_loss scores steps 1 through width - 1, with inclusive mask bounds.
+    empty = not any(
+        max(1, start) <= min(length, width - 1)
+        for start, length in zip(offsets, lengths)
+    )
+    if group is not None and group.size() > 1:
+        # Every worker must participate, including those with valid targets.
+        empty = mx.distributed.all_sum(
+            mx.array(int(empty)), group=group, stream=mx.cpu
+        ).item()
+    if empty:
+        raise ValueError(
+            "At least one worker has no supervised tokens in its batch "
+            f"(max_seq_length={max_seq_length}). Increase max_seq_length "
+            "or shorten the prompts."
+        )
+
+
 def iterate_batches(
     dataset,
     batch_size,
@@ -108,6 +127,8 @@ def iterate_batches(
     loop=False,
     seed=None,
     comm_group=None,
+    *,
+    check_targets=False,
 ):
     # Sort by length:
     if isinstance(dataset, CacheDataset):
@@ -168,11 +189,21 @@ def iterate_batches(
                 lengths[j] = (
                     truncated_length  # Update lengths to match truncated lengths
                 )
+            if check_targets:
+                _check_targets(
+                    offsets, lengths, max_length_in_batch, max_seq_length, comm_group
+                )
             batch = mx.array(batch_arr)
             yield batch, mx.array(list(zip(offsets, lengths)))
 
         if not loop:
             break
+
+
+def _batches_for_loss(iterator, loss, **kwargs):
+    if iterator is iterate_batches and loss is default_loss:
+        kwargs["check_targets"] = True
+    return iterator(**kwargs)
 
 
 def evaluate(
@@ -194,7 +225,9 @@ def evaluate(
 
     batch_iter = zip(
         index_iterator,
-        iterate_batches(
+        _batches_for_loss(
+            iterate_batches,
+            loss,
             dataset=dataset,
             batch_size=batch_size,
             max_seq_length=max_seq_length,
@@ -273,7 +306,9 @@ def train(
         # Main training loop
         for it, batch in zip(
             range(1, args.iters + 1),
-            iterate_batches(
+            _batches_for_loss(
+                iterate_batches,
+                loss,
                 dataset=train_dataset,
                 batch_size=args.batch_size,
                 max_seq_length=args.max_seq_length,

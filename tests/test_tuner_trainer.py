@@ -1,11 +1,16 @@
 # Copyright © 2025 Apple Inc.
 
+import tempfile
 import unittest
+from pathlib import Path
+from unittest.mock import patch
 
 import mlx.core as mx
 import mlx.nn as nn
+import mlx.optimizers as optim
 import numpy as np
 
+from mlx_lm.tuner import trainer
 from mlx_lm.tuner.trainer import iterate_batches
 
 
@@ -19,6 +24,98 @@ class MockDistributedGroup:
 
     def size(self):
         return self._size
+
+
+class TestMaskedBatches(unittest.TestCase):
+    # Each row has ten tokens. Only positions 0 through 7 survive truncation.
+    tokens = [1, 2, 1, 2, 1, 1, 2, 3, 2, 1]
+
+    def setUp(self):
+        self.model = nn.Embedding(4, 4)
+        self.model.weight = mx.eye(4)
+        self.optimizer = optim.SGD(learning_rate=0.1)
+
+    def _train_once(self, offsets):
+        rows = [(self.tokens, offset) for offset in offsets]
+        with (
+            tempfile.TemporaryDirectory() as tmp,
+            patch.object(trainer, "maybe_set_recommended_wired_limit"),
+            patch.object(trainer, "TrainUI"),
+        ):
+            args = trainer.TrainingArgs(
+                iters=1,
+                batch_size=len(rows),
+                max_seq_length=8,
+                adapter_file=str(Path(tmp) / "adapters.safetensors"),
+            )
+            trainer.train(self.model, self.optimizer, rows, args=args)
+
+    def _evaluate(self, offsets, **kwargs):
+        rows = [(self.tokens, offset) for offset in offsets]
+        return trainer.evaluate(
+            self.model,
+            rows,
+            batch_size=len(rows),
+            num_batches=1,
+            max_seq_length=8,
+            **kwargs,
+        )
+
+    def test_train_rejects_prompt_at_limit_before_update(self):
+        before = self.model.weight.tolist()
+        with self.assertRaisesRegex(ValueError, "max_seq_length"):
+            self._train_once([8])
+        self.assertEqual(self.optimizer.step.item(), 0)
+        self.assertEqual(self.model.weight.tolist(), before)
+
+    def test_evaluate_rejects_prompt_over_limit(self):
+        with self.assertRaisesRegex(ValueError, "max_seq_length"):
+            self._evaluate([9])
+
+    def test_evaluate_rejects_empty_shard_on_all_workers(self):
+        # Only rank 0 has no targets. Both ranks must participate and stop.
+        for rank, empty in ((0, 1), (1, 0)):
+            group = MockDistributedGroup(rank, 2)
+            with (
+                self.subTest(rank=rank),
+                patch.object(mx.distributed, "init", return_value=group),
+                patch.object(
+                    mx.distributed, "all_sum", return_value=mx.array(1)
+                ) as all_sum,
+            ):
+                with self.assertRaisesRegex(ValueError, "max_seq_length"):
+                    self._evaluate([8, 6])
+                all_sum.assert_called_once()
+                self.assertEqual(all_sum.call_args.args[0].item(), empty)
+                self.assertIs(all_sum.call_args.kwargs["group"], group)
+
+    def test_mixed_batch_matches_valid_example(self):
+        expected_loss = self._evaluate([6])
+        self.assertTrue(np.isfinite(expected_loss))
+        self.assertAlmostEqual(self._evaluate([8, 6]), expected_loss, places=6)
+        self._train_once([6])
+        expected = self.model.weight.tolist()
+        self.assertTrue(np.isfinite(expected).all())
+        self.assertNotEqual(expected, mx.eye(4).tolist())
+        self.model.weight = mx.eye(4)
+        self.optimizer = optim.SGD(learning_rate=0.1)
+        self._train_once([8, 6])
+        np.testing.assert_allclose(self.model.weight.tolist(), expected, atol=1e-6)
+
+    def test_one_target_survives_truncation(self):
+        self._train_once([7])
+        self.assertEqual(self.optimizer.step.item(), 1)
+        self.assertTrue(mx.isfinite(self.model.weight).all().item())
+        self.assertNotEqual(self.model.weight.tolist(), mx.eye(4).tolist())
+
+    def test_unmasked_truncation(self):
+        self.assertTrue(np.isfinite(self._evaluate([0])))
+
+    def test_custom_loss_can_ignore_prompt_offsets(self):
+        def custom_loss(model, batch, lengths):
+            return mx.array(2.0), mx.array(1)
+
+        self.assertEqual(self._evaluate([8], loss=custom_loss), 2.0)
 
 
 class TestTunerTrainer(unittest.TestCase):
